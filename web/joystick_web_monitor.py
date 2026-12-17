@@ -897,21 +897,37 @@ class JoystickHub:
                 self._clients.remove(q)
 
     def _run_driver(self) -> None:
+        def _serialize_devices(devs) -> List[Dict[str, Any]]:
+            return [
+                {
+                    "pad_index": d.pad_index,
+                    "product": d.product,
+                    "vendor_id": d.vendor_id,
+                    "product_id": d.product_id,
+                    "location_id": d.location_id,
+                    "max_input_report_size": d.max_input_report_size,
+                    "max_output_report_size": d.max_output_report_size,
+                }
+                for d in devs
+            ]
+
         with TwinUSBJoystickDriver(deadzone=self.deadzone) as drv:
             with self._clients_lock:
-                self._devices_info = [
-                    {
-                        "pad_index": d.pad_index,
-                        "product": d.product,
-                        "vendor_id": d.vendor_id,
-                        "product_id": d.product_id,
-                        "location_id": d.location_id,
-                        "max_input_report_size": d.max_input_report_size,
-                        "max_output_report_size": d.max_output_report_size,
-                    }
-                    for d in drv.devices
-                ]
+                self._devices_info = _serialize_devices(drv.devices)
             self._ready_event.set()
+
+            def on_devices_changed(devs) -> None:
+                with self._clients_lock:
+                    self._devices_info = _serialize_devices(devs)
+                    active_pads = {d.pad_index for d in devs}
+                    for k in list(self._latest.keys()):
+                        if k not in active_pads:
+                            self._latest.pop(k, None)
+                    for k in list(self._last_raw.keys()):
+                        if k not in active_pads:
+                            self._last_raw.pop(k, None)
+                print(f"[HOT-PLUG] 当前已连接 {len(devs)} 个 GamePad HID 接口", flush=True)
+                self._broadcast("info", self.snapshot_info())
 
             def on_state(state: GamepadState) -> None:
                 self._total_packets += 1
@@ -924,6 +940,7 @@ class JoystickHub:
                 if changed or (self._total_packets % 25 == 0):
                     self._broadcast("state", serialized)
 
+            drv.register_device_change_callback(on_devices_changed)
             drv.register_callback(on_state)
             while not self._stop_event.is_set():
                 drv.poll(timeout=0.02)

@@ -234,6 +234,14 @@ IOHIDReportCallback = ctypes.CFUNCTYPE(
     CFIndex,                         # reportLength
 )
 
+IOHIDDeviceCallback = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_void_p,                 # context
+    IOReturn,                        # result
+    ctypes.c_void_p,                 # sender (IOHIDManagerRef)
+    IOHIDDeviceRef,                  # device
+)
+
 _IOKIT_LIB.IOHIDManagerCreate.argtypes = [CFAllocatorRef, ctypes.c_uint32]
 _IOKIT_LIB.IOHIDManagerCreate.restype = IOHIDManagerRef
 
@@ -254,6 +262,20 @@ _IOKIT_LIB.IOHIDManagerScheduleWithRunLoop.restype = None
 
 _IOKIT_LIB.IOHIDManagerUnscheduleFromRunLoop.argtypes = [IOHIDManagerRef, CFRunLoopRef, CFStringRef]
 _IOKIT_LIB.IOHIDManagerUnscheduleFromRunLoop.restype = None
+
+_IOKIT_LIB.IOHIDManagerRegisterDeviceMatchingCallback.argtypes = [
+    IOHIDManagerRef,
+    IOHIDDeviceCallback,
+    ctypes.c_void_p,
+]
+_IOKIT_LIB.IOHIDManagerRegisterDeviceMatchingCallback.restype = None
+
+_IOKIT_LIB.IOHIDManagerRegisterDeviceRemovalCallback.argtypes = [
+    IOHIDManagerRef,
+    IOHIDDeviceCallback,
+    ctypes.c_void_p,
+]
+_IOKIT_LIB.IOHIDManagerRegisterDeviceRemovalCallback.restype = None
 
 _IOKIT_LIB.IOHIDDeviceGetProperty.argtypes = [IOHIDDeviceRef, CFStringRef]
 _IOKIT_LIB.IOHIDDeviceGetProperty.restype = CFTypeRef
@@ -347,9 +369,13 @@ class TwinUSBJoystickDriver:
         self._manager: Optional[IOHIDManagerRef] = None
         self._devices: List[IOHIDDeviceRef] = []
         self._device_infos: List[GamepadDeviceInfo] = []
-        self._buffers: List[ctypes.Array] = []
-        self._c_callbacks: List[IOHIDReportCallback] = []
+        self._device_by_ptr: dict[int, int] = {}
+        self._buffers: dict[int, ctypes.Array] = {}
+        self._c_callbacks: dict[int, IOHIDReportCallback] = {}
+        self._match_cb: Optional[IOHIDDeviceCallback] = None
+        self._remove_cb: Optional[IOHIDDeviceCallback] = None
         self._user_callbacks: List[Callable[[GamepadState], None]] = []
+        self._device_change_callbacks: List[Callable[[List[GamepadDeviceInfo]], None]] = []
         self._latest_states: dict[int, GamepadState] = {}
         self._report_counts: dict[int, int] = {}
         self._is_open = False
@@ -376,6 +402,12 @@ class TwinUSBJoystickDriver:
     def register_callback(self, callback: Callable[[GamepadState], None]) -> None:
         """Register a listener invoked whenever an input report arrives."""
         self._user_callbacks.append(callback)
+
+    def register_device_change_callback(
+        self, callback: Callable[[List[GamepadDeviceInfo]], None]
+    ) -> None:
+        """Register a listener invoked when a gamepad is plugged in or unplugged."""
+        self._device_change_callbacks.append(callback)
 
     def open(self) -> List[GamepadDeviceInfo]:
         if self._is_open:
@@ -419,6 +451,12 @@ class TwinUSBJoystickDriver:
                 "On macOS, ensure Terminal/IDE has Input Monitoring permission if required."
             )
 
+        # Register hot-plug matching & removal callbacks BEFORE scheduling with RunLoop
+        self._match_cb = IOHIDDeviceCallback(self._on_device_matched)
+        self._remove_cb = IOHIDDeviceCallback(self._on_device_removed)
+        _IOKIT_LIB.IOHIDManagerRegisterDeviceMatchingCallback(manager, self._match_cb, None)
+        _IOKIT_LIB.IOHIDManagerRegisterDeviceRemovalCallback(manager, self._remove_cb, None)
+
         _IOKIT_LIB.IOHIDManagerScheduleWithRunLoop(
             manager, _CF_LIB.CFRunLoopGetCurrent(), _kCFRunLoopDefaultMode
         )
@@ -427,6 +465,69 @@ class TwinUSBJoystickDriver:
         self._is_open = True
         self._bind_devices()
         return self.devices
+
+    def _attach_device(self, dev: IOHIDDeviceRef) -> bool:
+        dev_ptr = int(dev)
+        if dev_ptr in self._device_by_ptr:
+            return False
+
+        # Assign the lowest available pad_index (0, 1, ...)
+        used_indices = set(self._device_by_ptr.values())
+        pad_idx = 0
+        while pad_idx in used_indices:
+            pad_idx += 1
+
+        info = GamepadDeviceInfo(
+            pad_index=pad_idx,
+            product=_get_device_str_prop(dev, "Product") or "Twin USB Joystick",
+            vendor_id=_get_device_int_prop(dev, "VendorID") or self.vendor_id,
+            product_id=_get_device_int_prop(dev, "ProductID") or self.product_id,
+            location_id=_get_device_int_prop(dev, "LocationID") or 0,
+            max_input_report_size=_get_device_int_prop(dev, "MaxInputReportSize")
+            or INPUT_REPORT_SIZE,
+            max_output_report_size=_get_device_int_prop(dev, "MaxOutputReportSize")
+            or OUTPUT_REPORT_SIZE,
+        )
+        self._device_by_ptr[dev_ptr] = pad_idx
+        self._devices.append(dev)
+        self._device_infos.append(info)
+        self._device_infos.sort(key=lambda d: d.pad_index)
+        self._report_counts.setdefault(pad_idx, 0)
+
+        buf_size = max(info.max_input_report_size, INPUT_REPORT_SIZE)
+        buf = (ctypes.c_uint8 * buf_size)()
+        cb = self._make_report_callback(pad_idx)
+        self._buffers[dev_ptr] = buf
+        self._c_callbacks[dev_ptr] = cb
+
+        _IOKIT_LIB.IOHIDDeviceRegisterInputReportCallback(dev, buf, buf_size, cb, None)
+        return True
+
+    def _detach_device(self, dev: IOHIDDeviceRef) -> bool:
+        dev_ptr = int(dev)
+        pad_idx = self._device_by_ptr.pop(dev_ptr, None)
+        if pad_idx is None:
+            return False
+        self._buffers.pop(dev_ptr, None)
+        self._c_callbacks.pop(dev_ptr, None)
+        self._devices = [d for d in self._devices if int(d) != dev_ptr]
+        self._device_infos = [i for i in self._device_infos if i.pad_index != pad_idx]
+        self._latest_states.pop(pad_idx, None)
+        return True
+
+    def _on_device_matched(self, context, result, sender, device) -> None:
+        if result != kIOReturnSuccess or not device:
+            return
+        if self._attach_device(device):
+            for fn in self._device_change_callbacks:
+                fn(self.devices)
+
+    def _on_device_removed(self, context, result, sender, device) -> None:
+        if not device:
+            return
+        if self._detach_device(device):
+            for fn in self._device_change_callbacks:
+                fn(self.devices)
 
     def _bind_devices(self) -> None:
         assert self._manager is not None
@@ -446,32 +547,8 @@ class TwinUSBJoystickDriver:
 
         # Deterministic ordering by pointer address / location
         raw_devices.sort(key=lambda d: (_get_device_int_prop(d, "LocationID") or 0, int(d)))
-
-        for pad_idx, dev in enumerate(raw_devices):
-            info = GamepadDeviceInfo(
-                pad_index=pad_idx,
-                product=_get_device_str_prop(dev, "Product") or "Twin USB Joystick",
-                vendor_id=_get_device_int_prop(dev, "VendorID") or self.vendor_id,
-                product_id=_get_device_int_prop(dev, "ProductID") or self.product_id,
-                location_id=_get_device_int_prop(dev, "LocationID") or 0,
-                max_input_report_size=_get_device_int_prop(dev, "MaxInputReportSize")
-                or INPUT_REPORT_SIZE,
-                max_output_report_size=_get_device_int_prop(dev, "MaxOutputReportSize")
-                or OUTPUT_REPORT_SIZE,
-            )
-            self._devices.append(dev)
-            self._device_infos.append(info)
-            self._report_counts[pad_idx] = 0
-
-            buf_size = max(info.max_input_report_size, INPUT_REPORT_SIZE)
-            buf = (ctypes.c_uint8 * buf_size)()
-            cb = self._make_report_callback(pad_idx)
-            self._buffers.append(buf)
-            self._c_callbacks.append(cb)
-
-            _IOKIT_LIB.IOHIDDeviceRegisterInputReportCallback(
-                dev, buf, buf_size, cb, None
-            )
+        for dev in raw_devices:
+            self._attach_device(dev)
 
     def _make_report_callback(self, pad_idx: int) -> IOHIDReportCallback:
         def _on_report(context, result, sender, report_type, report_id, report_ptr, report_len):
@@ -530,8 +607,11 @@ class TwinUSBJoystickDriver:
             self._manager = None
         self._devices.clear()
         self._device_infos.clear()
+        self._device_by_ptr.clear()
         self._buffers.clear()
         self._c_callbacks.clear()
+        self._match_cb = None
+        self._remove_cb = None
         self._is_open = False
 
 
